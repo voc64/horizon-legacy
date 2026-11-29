@@ -23,6 +23,8 @@ use winit::{
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const D3DERR_DEVICELOST: HRESULT = HRESULT(0x88760868u32 as i32);
 const D3DERR_DEVICENOTRESET: HRESULT = HRESULT(0x88760869u32 as i32);
+const D3DERR_NOTAVAILABLE: HRESULT = HRESULT(0x8876086au32 as i32);
+const D3DERR_INVALIDCALL: HRESULT = HRESULT(0x8876086cu32 as i32);
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
 const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2;
 const MAX_QUADS: u32 = 16_383;
@@ -363,6 +365,7 @@ pub struct Device {
     using_dynamic_indices: bool,
     reset_pending: bool,
     surface_pending: bool,
+    refused_present_size: Option<[u32; 2]>,
     lost: bool,
     scene: bool,
     anisotropy: u32,
@@ -723,6 +726,7 @@ impl Device {
             using_dynamic_indices: false,
             reset_pending: false,
             surface_pending: true,
+            refused_present_size: None,
             lost: false,
             scene: false,
             anisotropy: 1,
@@ -895,6 +899,7 @@ impl Device {
             using_dynamic_indices: false,
             reset_pending: false,
             surface_pending: true,
+            refused_present_size: None,
             lost: self.lost,
             scene: false,
             anisotropy: self.anisotropy,
@@ -1054,6 +1059,7 @@ impl Device {
         }
         self.present.BackBufferWidth = width;
         self.present.BackBufferHeight = height;
+        self.refused_present_size = None;
         self.surface_pending = true;
     }
     pub fn vsync(&mut self, on: bool) {
@@ -1083,9 +1089,23 @@ impl Device {
         self.inner.presentation.borrow_mut().take();
         *self.inner.world.borrow_mut() = world_target::State::default();
     }
-    fn create_presentation(&mut self) -> Result<()> {
+    fn window_size(&self) -> [u32; 2] {
+        [self.present.BackBufferWidth, self.present.BackBufferHeight]
+    }
+
+    /// Actual HUD target for the current frame. Input and layout still use the window.
+    pub fn presentation_size(&self) -> [u32; 2] {
+        self.inner
+            .presentation
+            .borrow()
+            .as_ref()
+            .map_or_else(|| self.window_size(), |p| [p.width, p.height])
+    }
+
+    fn create_presentation(&mut self, size: [u32; 2]) -> Result<()> {
         self.detach_presentation();
         let mut params = self.present;
+        [params.BackBufferWidth, params.BackBufferHeight] = size;
         // SAFETY: all surfaces belong to this device, have matching dimensions,
         // formats and sample count, and are released together before a real Reset.
         unsafe {
@@ -1119,9 +1139,11 @@ impl Device {
         }
         self.surface_pending = false;
         log::info!(
-            "D3D9 presentation {}x{} recreated; terrain buffers preserved",
+            "D3D9 presentation {}x{} for window {}x{}; terrain buffers preserved",
             params.BackBufferWidth,
-            params.BackBufferHeight
+            params.BackBufferHeight,
+            self.present.BackBufferWidth,
+            self.present.BackBufferHeight
         );
         Ok(())
     }
@@ -1207,20 +1229,48 @@ impl Device {
             self.reset_pending = false;
             self.lost = false;
             self.resets += 1;
+            self.refused_present_size = None;
             self.surface_pending = true;
         }
+        let window = self.window_size();
+        #[cfg(feature = "dev-diagnostics")]
+        let reduced = self
+            .benchmark_slot
+            .is_some_and(crate::benchmark::Slot::scale_presentation)
+            && scale < 1.0;
+        #[cfg(not(feature = "dev-diagnostics"))]
+        let reduced = false;
+        let mut target = if reduced {
+            crate::world_buffer_size(window[0], window[1], scale, self.caps.max_texture)
+                .filter(|&size| Some(size) != self.refused_present_size)
+                .unwrap_or(window)
+        } else {
+            window
+        };
         let matches = self.inner.presentation.borrow().as_ref().is_some_and(|p| {
-            p.width == self.present.BackBufferWidth
-                && p.height == self.present.BackBufferHeight
-                && p.interval == self.present.PresentationInterval
+            [p.width, p.height] == target && p.interval == self.present.PresentationInterval
         });
         let recreate_presentation = self.surface_pending || !matches;
-        if recreate_presentation && let Err(error) = self.create_presentation() {
-            if is_device_lost(error.as_ref()) {
-                self.lost = true;
-                return Ok(false);
+        if recreate_presentation {
+            let mut created = self.create_presentation(target);
+            if let Err(error) = &created
+                && target != window
+                && !is_device_lost(error.as_ref())
+            {
+                log::warn!(
+                    "D3D9 reduced swap chain {target:?} unavailable: {error}; retrying window size"
+                );
+                self.refused_present_size = Some(target);
+                target = window;
+                created = self.create_presentation(window);
             }
-            return Err(error);
+            if let Err(error) = created {
+                if is_device_lost(error.as_ref()) {
+                    self.lost = true;
+                    return Ok(false);
+                }
+                return Err(error);
+            }
         }
         self.using_dynamic_indices = false;
         self.mesh_uploads = 0;
@@ -1266,7 +1316,7 @@ impl Device {
             probe.begin(&self.inner.device);
         }
         // Select the world target before Clear, so scaling does not also clear a full-size window.
-        self.select_world_target(scale)?;
+        self.select_world_target(if target == window { scale } else { 1.0 })?;
         // SAFETY: state values are D3D9 constants; begin/finish pair on this thread.
         unsafe {
             profile_call!(
@@ -1381,18 +1431,26 @@ impl Device {
         if let Some(probe) = &mut self.gpu_probe {
             probe.end(self.benchmark_slot);
         }
-        // SAFETY: null rectangles present the complete windowed swapchain.
+        let presentation = self.inner.presentation.borrow();
+        let p = presentation
+            .as_ref()
+            .ok_or("D3D9 presentation surface missing")?;
+        // DISCARD requires null rectangles. D3D9 maps the entire back buffer to the client area.
         match unsafe {
-            self.inner
-                .presentation
-                .borrow()
-                .as_ref()
-                .ok_or("D3D9 presentation surface missing")?
-                .chain
+            p.chain
                 .Present(ptr::null(), ptr::null(), HWND::default(), ptr::null(), 0)
         } {
             Err(e) if e.code() == D3DERR_DEVICELOST || e.code() == D3DERR_DEVICENOTRESET => {
                 self.lost = true;
+                Ok(false)
+            }
+            Err(e)
+                if [p.width, p.height] != self.window_size()
+                    && matches!(e.code(), D3DERR_INVALIDCALL | D3DERR_NOTAVAILABLE) =>
+            {
+                log::warn!("D3D9 scaled Present rejected: {e}; restoring the window-sized chain");
+                self.refused_present_size = Some([p.width, p.height]);
+                self.surface_pending = true;
                 Ok(false)
             }
             Err(e) => Err(e.into()),

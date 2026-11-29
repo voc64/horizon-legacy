@@ -36,7 +36,7 @@ pub use preferences::{ColorDepth, Preferences, VertexProcessing};
 #[cfg(any(windows, test))]
 mod readback;
 mod screen;
-pub use screen::{GuiDepth, ScreenVertex};
+pub use screen::{GuiDepth, HudViewport, ScreenVertex};
 mod fog;
 pub use fog::{Fog, FogProgram};
 mod tiles;

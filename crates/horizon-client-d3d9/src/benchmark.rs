@@ -35,15 +35,19 @@ pub(super) fn solid_gap_min_vertices(software_vertices: bool, slot: Option<Slot>
 pub enum RouteArm {
     A,
     B,
+    PresentA,
+    PresentB,
 }
 
 impl RouteArm {
-    pub const ARMS: [Self; 2] = [Self::A, Self::B];
+    pub const ARMS: [Self; 4] = [Self::A, Self::B, Self::PresentA, Self::PresentB];
 
     pub fn command(self) -> &'static str {
         match self {
             Self::A => "route_a",
             Self::B => "route_b",
+            Self::PresentA => "present_a",
+            Self::PresentB => "present_b",
         }
     }
 
@@ -51,11 +55,11 @@ impl RouteArm {
         Slot {
             number: 0,
             arm: match self {
-                Self::A => 0,
-                Self::B => 1,
+                Self::A | Self::PresentA => 0,
+                Self::B | Self::PresentB => 1,
             },
             measuring: true,
-            route: true,
+            route: Some(self),
         }
     }
 }
@@ -65,7 +69,7 @@ pub struct Slot {
     pub number: u32,
     arm: u8,
     pub measuring: bool,
-    route: bool,
+    route: Option<RouteArm>,
 }
 
 impl Slot {
@@ -79,16 +83,22 @@ impl Slot {
             number: block * 4 + position as u32,
             arm: order[position],
             measuring: within - start >= WARMUP_SECONDS,
-            route: false,
+            route: None,
         })
     }
 
     pub(super) fn solid_gap_min_vertices(self) -> Option<u32> {
-        (self.arm & 1 != 0).then_some(SOLID_GAP_VERTICES)
+        let split = matches!(self.route, Some(RouteArm::PresentA | RouteArm::PresentB))
+            || self.arm & 1 != 0;
+        split.then_some(SOLID_GAP_VERTICES)
     }
 
     pub(super) fn pack_visible_solid(self) -> bool {
-        !self.route && self.arm & 2 != 0
+        self.route.is_none() && self.arm & 2 != 0
+    }
+
+    pub(super) fn scale_presentation(self) -> bool {
+        self.route == Some(RouteArm::PresentB)
     }
 
     pub(super) fn arm(self) -> char {
@@ -99,10 +109,10 @@ impl Slot {
         format!(
             "DX9 benchmark slot={} trial={} arm={} measuring={} min_gap_vertices={} pack_visible={}",
             self.number,
-            if self.route {
-                "SolidGapsRoute"
-            } else {
-                "SolidPack"
+            match self.route {
+                Some(RouteArm::PresentA | RouteArm::PresentB) => "PresentScaleRoute",
+                Some(_) => "SolidGapsRoute",
+                None => "SolidPack",
             },
             self.arm(),
             self.measuring,
@@ -165,7 +175,7 @@ mod tests {
                     number: 0,
                     arm,
                     measuring: true,
-                    route: false,
+                    route: None,
                 };
                 (slot.solid_gap_min_vertices(), slot.pack_visible_solid())
             }),
@@ -179,8 +189,23 @@ mod tests {
     }
 
     #[test]
+    fn presentation_arms_share_the_gameplay_terrain_plan() {
+        let [a, b] = [RouteArm::PresentA, RouteArm::PresentB].map(RouteArm::slot);
+        for slot in [a, b] {
+            assert_eq!(
+                solid_gap_min_vertices(true, Some(slot)),
+                solid_gap_min_vertices(true, None)
+            );
+            assert!(!slot.pack_visible_solid());
+        }
+        assert!(!a.scale_presentation());
+        assert!(b.scale_presentation());
+        assert!(b.marker().contains("trial=PresentScaleRoute arm=B"));
+    }
+
+    #[test]
     fn dev_software_vertex_processing_defaults_to_b_and_route_a_overrides_it() {
-        let [control, split] = RouteArm::ARMS.map(RouteArm::slot);
+        let [control, split] = [RouteArm::A, RouteArm::B].map(RouteArm::slot);
         assert_eq!(solid_gap_min_vertices(true, None), Some(512));
         assert_eq!(solid_gap_min_vertices(true, Some(control)), None);
         assert_eq!(solid_gap_min_vertices(true, Some(split)), Some(512));

@@ -58,6 +58,13 @@ The game displays the mode. A uses the unsplit control and B uses the
 from the original resident arenas. Keep the same route and graphics
 settings and attach both captures and the matching latest.log.
 Use /profiler stop client at the end of each route.
+To compare the final windowed presentation paths, keep the window size, VSync
+and Resolution Scale fixed (50% or 75%). Use the same warmed route in A-B-B-A
+order with /profiler start client present_a or /profiler start client present_b.
+A draws a native-size HUD. B scales the HUD and world together in Present.
+Stop each with /profiler stop client. At 100% the two paths are identical.
+See docs/legacy-d3d9-perf.md for the comparison and image checks.
+
 For an ordinary dev route capture, /profiler start client gpu selects the
 current gameplay plan and includes DX9 EVENT measurements in latest.log.
 On hardware VP and ordinary packages, record the fixed route for 60-90 seconds
