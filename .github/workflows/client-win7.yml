@@ -15,7 +15,7 @@ on:
       - 'AGENTS.md'
       - 'docs/legacy-d3d9.md'
   pull_request:
-    branches: [main]
+    branches: [main, dx9-dev]
     paths:
       - 'crates/**'
       - 'third_party/**'
@@ -56,6 +56,7 @@ jobs:
         run: tools/bootstrap_win7_cross.sh "$RUNNER_TEMP/win7-client/cross" "$WIN7_ARCH"
       - name: Build DX9 client and audit Win7 imports
         env:
+          WIN7_D3D9_DEV: ${{ (github.base_ref == 'dx9-dev' || github.head_ref == 'dx9-dev' || github.ref_name == 'dx9-dev') && '1' || '0' }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/work/win7-client/target
           WIN7_BUILD_ROOT: ${{ runner.temp }}/win7-client
           WIN7_CROSS_ROOT: ${{ runner.temp }}/win7-client/cross
