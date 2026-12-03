@@ -1,6 +1,46 @@
 //! Already projected HUD vertices bypass D3D9's software transform/lighting.
 use crate::{PaintWindow, Vertex};
 
+/// Convert window pixels to the actual swap-chain raster. Layout and input stay in window space.
+#[derive(Clone, Copy)]
+pub struct HudViewport {
+    window: [u32; 2],
+    target: [u32; 2],
+}
+impl HudViewport {
+    pub fn new(window: [u32; 2], target: [u32; 2]) -> Self {
+        Self {
+            window: window.map(|n| n.max(1)),
+            target,
+        }
+    }
+
+    pub fn pixel_scale(self, gui_scale: f32) -> [f32; 2] {
+        if self.window == self.target {
+            return [gui_scale; 2];
+        }
+        std::array::from_fn(|i| gui_scale * (self.target[i] as f32 / self.window[i] as f32))
+    }
+
+    /// Use the same edge for adjoining half-open rectangles. A target pixel belongs
+    /// to a rectangle when its centre maps inside the original window rectangle.
+    pub fn scissor(self, [x, y, w, h]: [u32; 4]) -> Option<[u32; 4]> {
+        if self.window == self.target {
+            return (w != 0 && h != 0).then_some([x, y, w, h]);
+        }
+        let edge = |axis: usize, value: u32| {
+            let window = u64::from(self.window[axis]);
+            let numerator = u64::from(value.min(self.window[axis])) * u64::from(self.target[axis]);
+            ((numerator + (window - 1) / 2) / window) as u32
+        };
+        let left = edge(0, x);
+        let top = edge(1, y);
+        let right = edge(0, x.saturating_add(w));
+        let bottom = edge(1, y.saturating_add(h));
+        (left < right && top < bottom).then_some([left, top, right - left, bottom - top])
+    }
+}
+
 /// Only a depth-writing model intersecting previous model pixels needs another
 /// clear. Independent inventory slots can share depth and adjacent draw ranges.
 #[derive(Default)]
@@ -21,16 +61,24 @@ impl GuiDepth {
         self.window.bytes()
     }
     pub fn clear_for(&mut self, positions: impl IntoIterator<Item = [f32; 2]>, scale: f32) -> bool {
+        self.clear_for_scaled(positions, [scale; 2])
+    }
+
+    pub fn clear_for_scaled(
+        &mut self,
+        positions: impl IntoIterator<Item = [f32; 2]>,
+        scale: [f32; 2],
+    ) -> bool {
         let mut bounds = [
             f32::INFINITY,
             f32::INFINITY,
             f32::NEG_INFINITY,
             f32::NEG_INFINITY,
         ];
-        let mut finite = scale.is_finite() && scale > 0.0;
+        let mut finite = scale.iter().all(|s| s.is_finite() && *s > 0.0);
         for pos in positions {
             for axis in 0..2 {
-                let p = pos[axis] * scale;
+                let p = pos[axis] * scale[axis];
                 finite &= p.is_finite();
                 bounds[axis] = bounds[axis].min(p);
                 bounds[axis + 2] = bounds[axis + 2].max(p);
@@ -78,10 +126,14 @@ impl ScreenVertex {
     /// Same orthographic viewport and half-pixel correction as the ordinary
     /// HUD projection, including depth for inventory models and scissor clips.
     pub fn from_gui(vertex: &Vertex, scale: f32) -> Self {
+        Self::from_gui_scaled(vertex, [scale; 2])
+    }
+
+    pub fn from_gui_scaled(vertex: &Vertex, scale: [f32; 2]) -> Self {
         Self {
             position: [
-                vertex.pos[0] * scale - 0.5,
-                vertex.pos[1] * scale - 0.5,
+                vertex.pos[0] * scale[0] - 0.5,
+                vertex.pos[1] * scale[1] - 0.5,
                 vertex.pos[2],
                 1.0,
             ],
@@ -94,6 +146,35 @@ impl ScreenVertex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reduced_hud_clip_matches_pixel_centres_even_on_odd_windows() {
+        let v = HudViewport::new([7, 5], [4, 3]);
+        assert_eq!(v.pixel_scale(2.0), [2.0 * (4.0 / 7.0), 2.0 * (3.0 / 5.0)]);
+        for x in 0..=7 {
+            for y in 0..=5 {
+                for w in 0..=7 {
+                    for h in 0..=5 {
+                        let clip = v.scissor([x, y, w, h]);
+                        for j in 0..3 {
+                            for i in 0..4 {
+                                let visible = clip.is_some_and(|[l, t, w, h]| {
+                                    (l..l + w).contains(&i) && (t..t + h).contains(&j)
+                                });
+                                let sample_x = (2 * i + 1) * 7;
+                                let sample_y = (2 * j + 1) * 5;
+                                assert_eq!(
+                                    visible,
+                                    (8 * x..8 * (x + w)).contains(&sample_x)
+                                        && (6 * y..6 * (y + h)).contains(&sample_y)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn screen_vertices_keep_subpixel_positions_depth_and_attributes() {
         let vertex = Vertex {

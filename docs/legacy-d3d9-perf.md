@@ -3540,3 +3540,44 @@ Local ordinary and dev compile checks, including compilation of
 renderer tests, passed for both targets. All 43 DX9 dev unit tests and the
 route command parser check pass. The direct native A/B motion
 measurements and visual and Reset coverage remain to be collected.
+
+#### Compare the two presentation paths at equal world resolution
+
+The dev SWVP client accepts `/profiler start client present_a` and
+`/profiler start client present_b`. Both use the ordinary 512-vertex gap split,
+identical profiling and the saved Resolution Scale, color and VSync. At 50%
+in a 1024×600 window, A renders the world at 512×300, stretches it to
+1024×600 and draws the HUD there. B draws the same world and the HUD directly
+into a 512×300 additional swap chain. Windowed Present scales that surface
+to the client area. Text and inventory models have fewer samples in B.
+Window input, hit testing and UI layout still use the original client size.
+Screenshots capture the actual back buffer. At 100% the two paths coincide.
+Supersampling keeps the full-size HUD and the usual world resolve in both arms.
+
+With RGB565 and D24X8 the change removes a nominal 3.52 MiB of simultaneous
+color/depth surfaces at 1024×600 (one full-size pair). At 50% A writes a
+full-size 1.17 MiB color destination in StretchRect before it submits the
+HUD. B omits that explicit resolve. These are logical surface sizes. The
+driver may still stretch, convert or copy at presentation. Actual DRAM traffic
+and the cost of desktop composition require a hardware comparison.
+
+A short native x64 HAL smoke test on Intel Arc B390, forced SWVP, confirmed
+RGB565, the expected back-buffer dimensions, resolve selection and
+pixel-checked clipped HUD readback for both arms at 50/75/100/125%. It
+covered a 1024×600 window, an odd 853×479 window, zero-size rendering and
+return to the ordinary world-scale path. At 1024×600 and 50%, A allocated
+921,600 bytes of additional world surfaces, B allocated zero. In a three-second
+A–B–B–A loop drawing a clear and one clipped rectangle, the four mean frame
+submission intervals were 0.126 / 0.141 / 0.183 / 0.195 ms. The order drift
+exceeded the differences within pairs. This test covers API behaviour on Arc.
+The GMA gameplay comparison and recovery from an actual device loss remain open.
+
+On the same warmed GMA3150 route, hold the window at 1024×600, set world
+scale to 50% or 75%, and record A–B–B–A in one session. Start each capture
+at the same point, then use `/profiler stop client` at the endpoint. Check
+the logged presentation dimensions and for driver fallback. Compare frames
+per elapsed second, total DX9, world resolve, Present wall and frame p95/p99.
+Preserve VSync and the other graphics options across arms. Repeat at 100%
+as a control and compare a physically smaller window separately to isolate
+the cost of the final stretch. Check HUD readability, inventory slot clicks,
+glint/scissor alignment, screenshots, resize, minimize/restore and Alt-Tab.

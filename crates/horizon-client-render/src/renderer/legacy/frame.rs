@@ -1530,6 +1530,9 @@ impl Renderer {
             }
         }
         let scale = h.scale;
+        let target = self.device.presentation_size();
+        let viewport = dx::HudViewport::new([self.config.width, self.config.height], target);
+        let pixel_scale = viewport.pixel_scale(scale);
         // D3D9's pixel centre is an integer; compensate by half a framebuffer pixel.
         let projection = Mat4::from_cols_array(&[
             2.0 * scale / self.config.width as f32,
@@ -1544,8 +1547,8 @@ impl Renderer {
             0.0,
             1.0,
             0.0,
-            -1.0 - 1.0 / self.config.width as f32,
-            1.0 + 1.0 / self.config.height as f32,
+            -1.0 - 1.0 / target[0] as f32,
+            1.0 + 1.0 / target[1] as f32,
             0.0,
             1.0,
         ]);
@@ -1558,12 +1561,19 @@ impl Renderer {
         for (range, blend) in h.runs() {
             let input = &h.vertices[range.start as usize..range.end as usize];
             let (scissor, depth) = match blend {
-                crate::hud::Blend::Depth(r) | crate::hud::Blend::DepthGlint(r) => (Some(r), true),
+                crate::hud::Blend::Depth(r) | crate::hud::Blend::DepthGlint(r) => {
+                    let Some(clip) = viewport.scissor(r) else {
+                        continue;
+                    };
+                    (Some(clip), true)
+                }
                 _ => (None, false),
             };
             if depth
                 && !matches!(blend, crate::hud::Blend::DepthGlint(_))
-                && self.gui_depth.clear_for(input.iter().map(|v| v.pos), scale)
+                && self
+                    .gui_depth
+                    .clear_for_scaled(input.iter().map(|v| v.pos), pixel_scale)
             {
                 self.gui_commands.push(GuiCommand::ClearDepth);
             }
@@ -1619,7 +1629,7 @@ impl Renderer {
             self.gui_screen.extend(
                 self.gui_vertices
                     .iter()
-                    .map(|v| dx::ScreenVertex::from_gui(v, scale)),
+                    .map(|v| dx::ScreenVertex::from_gui_scaled(v, pixel_scale)),
             );
         }
         phases.lap("d3d9_gui_project");
